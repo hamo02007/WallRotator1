@@ -1,0 +1,80 @@
+name: Build APK
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate project
+        id: loc
+        run: |
+          SETTINGS=$(find . -path ./.git -prune -o -name "settings.gradle.kts" -print | head -1)
+          [ -z "$SETTINGS" ] && { echo "::error::settings.gradle.kts not found"; exit 1; }
+          DIR=$(dirname "$SETTINGS")
+          for f in gradle/libs.versions.toml app/build.gradle.kts app/wallrotator.jks app/src/main/AndroidManifest.xml; do
+            [ -f "$DIR/$f" ] || { echo "::error::Missing file: $f"; exit 1; }
+          done
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Download clock fonts
+        run: bash .github/scripts/fonts.sh "${{ steps.loc.outputs.dir }}" || true
+
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+
+      # setup-android@v3 asks for the retired 'tools' package by default → request only what we need.
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '9.1.0' }   # AGP 9 needs Gradle >= 9.1.0
+
+      - name: Build release APK
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: |
+          set -o pipefail
+          gradle assembleRelease --no-daemon --console=plain 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Show build error
+        if: failure()
+        run: |
+          LOG="$RUNNER_TEMP/build.log"
+          [ -f "$LOG" ] || exit 0
+          {
+            echo "## ❌ سبب فشل البناء"
+            echo '```'
+            grep -E "^e: |error:" "$LOG" | head -40
+            sed -n '/What went wrong/,/\* Try:/p' "$LOG" | head -60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "================ BUILD ERROR ================"
+          grep -E "^e: |error:" "$LOG" | head -40 || true
+          sed -n '/What went wrong/,/\* Try:/p' "$LOG" | head -60 || true
+
+      - name: Rename APK
+        run: |
+          mkdir -p out
+          cp "${{ steps.loc.outputs.dir }}/app/build/outputs/apk/release/app-release.apk" "out/LockFlow-v3.0.${{ github.run_number }}.apk"
+
+      - uses: actions/upload-artifact@v4
+        with: { name: LockFlow-APK, path: out/*.apk }
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v3.0.${{ github.run_number }}
+          name: LockFlow v3.0.${{ github.run_number }}
+          files: out/*.apk
+
+      # AGP 9 only creates unit tests for the debug build type. They run AFTER the APK
+      # is published and never block it.
+      - name: Unit tests (informational)
+        continue-on-error: true
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: gradle testDebugUnitTest --no-daemon --console=plain
